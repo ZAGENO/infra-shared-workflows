@@ -29,6 +29,50 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Verify manifest repository access
+      shell: bash
+      env:
+        MANIFEST_TOKEN: ${{ inputs.token }}
+        MANIFEST_REPOSITORY: ${{ inputs.repository }}
+        MANIFEST_BRANCH: ${{ inputs.branch }}
+      run: |
+        if [[ -z "$MANIFEST_TOKEN" ]]; then
+          printf '::error::The manifest repository token is empty. Check the token step (or Actions secret) in the calling workflow and its availability to this job.\n' >&2
+          exit 1
+        fi
+
+        if ! http_code=$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
+          --output /dev/null --write-out '%{http_code}' \
+          --header "Authorization: Bearer $MANIFEST_TOKEN" \
+          --header 'Accept: application/vnd.github+json' \
+          --get --data-urlencode "ref=$MANIFEST_BRANCH" \
+          --url "${GITHUB_API_URL:-https://api.github.com}/repos/$MANIFEST_REPOSITORY/contents/"); then
+          printf '::error::Cannot reach the GitHub API. Check the runner DNS, proxy, TLS, and network access.\n' >&2
+          exit 1
+        fi
+
+        case "$http_code" in
+          200)
+            printf 'Token can read the manifest repository contents on the requested branch.\n'
+            ;;
+          401)
+            printf '::error::GitHub rejected the token (HTTP 401). Check that the caller passes an active token (GitHub App installation token or PAT), not a secret name, URL, or Bearer prefix.\n' >&2
+            exit 1
+            ;;
+          403)
+            printf '::error::GitHub denied repository access (HTTP 403). Check the repository access of the GitHub App installation, organization token approval, SSO authorization, IP restrictions, token permissions, and API rate limits.\n' >&2
+            exit 1
+            ;;
+          404)
+            printf '::error::Repository contents or branch are not visible to this token (HTTP 404). Check that the GitHub App installation or token owner includes this repository, has Contents permission, and that the branch exists.\n' >&2
+            exit 1
+            ;;
+          *)
+            printf '::error::GitHub repository access check returned HTTP %s.\n' "$http_code" >&2
+            exit 1
+            ;;
+        esac
+
     - name: Check out manifest repository
       uses: actions/checkout@v4
       with:
@@ -38,10 +82,30 @@ runs:
         path: argocd-manifests
 
     - name: Install yq
-      uses: dcarbone/install-yq-action@v1.1.1
-      with:
-        version: v4.52.2
-        force: 'true'
+      shell: bash
+      env:
+        YQ_VERSION: v4.52.2
+      run: |
+        case "$RUNNER_OS" in
+          Linux) platform=linux ;;
+          macOS) platform=darwin ;;
+          *) printf '::error::Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
+        esac
+        case "$RUNNER_ARCH" in
+          X64) architecture=amd64 ;;
+          ARM64) architecture=arm64 ;;
+          *) printf '::error::Unsupported runner architecture: %s\n' "$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+
+        install_dir="$RUNNER_TEMP/argocd-yq-$YQ_VERSION"
+        mkdir -p "$install_dir"
+        curl --fail --silent --show-error --location --retry 3 \
+          --connect-timeout 10 --max-time 120 \
+          --output "$install_dir/yq" \
+          "https://github.com/mikefarah/yq/releases/download/$YQ_VERSION/yq_${platform}_${architecture}"
+        chmod +x "$install_dir/yq"
+        "$install_dir/yq" --version
+        printf '%s\n' "$install_dir" >> "$GITHUB_PATH"
 
     - name: Update and push image tag
       shell: bash
