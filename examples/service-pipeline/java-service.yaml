@@ -1,0 +1,37 @@
+# Example caller: Java/Maven service (pilot: supplier-service).
+# Replaces maven.yaml, sonarcloud.yaml and build-and-push-image-us.yaml. Keep THIS file named like
+# the old image workflow (build-and-push-image-us.yaml) so run numbers continue; otherwise set
+# run_number_offset above the old workflow's last run number.
+#
+# Moving to trunk: the old pipeline ran per-branch Maven profiles (-P staging / -P production),
+# but the pom only defines `development` (protos repo) and `coverage`, so a single build is
+# equivalent. Delete build-push-aws.yaml (AWS is being retired).
+name: Build and Push Image
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['charts/**']
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pipeline:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ZAGENO/infra-shared-workflows/.github/workflows/service-pipeline.yaml@main # pin to @v1 once tagged
+    with:
+      service_name: supplier-service
+      language: java
+      java_version: '17'
+      maven_args: >-
+        -s settings.xml -P development,coverage
+        -Dsonar.coverage.exclusions="**/commands/**,**/state/**,**/events/**,**/exception/**,**/entity/**,**/constants/**,**/vo/**,**/config/**,**/model/**,**/interceptors/**,**/repositories/**,**/data/**,**/changelog/**"
+      sonar_project_key: ZAGENO_supplier-service
+      nexus_build_args: false   # the Dockerfile only copies the jar; it needs no Nexus access
+    secrets: inherit

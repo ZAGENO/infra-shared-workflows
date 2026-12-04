@@ -1,0 +1,35 @@
+# Example caller: Python service on trunk (pilot: cart-service).
+# Replace the contents of the repo's existing image workflow IN PLACE (same file name) so
+# github.run_number keeps counting up and image policies keep picking new tags.
+name: Build and Push Image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      environments:
+        description: "Comma-separated: development,staging"
+        required: false
+        default: development
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pipeline:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ZAGENO/infra-shared-workflows/.github/workflows/service-pipeline.yaml@main # pin to @v1 once tagged
+    with:
+      service_name: cart-service
+      language: python
+      python_version: '3.12'
+      python_extra_index_url: ${{ vars.NEXUS_PYPI_PROTOS_INDEX }}
+      test_command: pytest --cov=app --cov-report=xml
+      environments: ${{ inputs.environments }}
+    secrets: inherit
