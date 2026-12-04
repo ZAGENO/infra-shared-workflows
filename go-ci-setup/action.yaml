@@ -1,0 +1,105 @@
+name: 'Go CI setup'
+description: 'Used by .github/workflows/go-ci.yaml: optionally checks out an extra private repository read-only, then sets up Go'
+
+inputs:
+  go-version-file:
+    description: Path to go.mod (or go.work)
+    required: false
+    default: go.mod
+  source-repository:
+    description: Extra repository to check out (owner/name). Empty skips the checkout
+    required: false
+    default: ''
+  source-ref:
+    description: Commit, branch or tag of source-repository
+    required: false
+    default: ''
+  source-path:
+    description: Workspace-relative path for the checkout
+    required: false
+    default: ''
+  source-path-env:
+    description: Environment variable that receives source-path for later steps
+    required: false
+    default: PROTOS_DIR
+  source-app-id:
+    description: GitHub App ID with Contents read on source-repository
+    required: false
+    default: ''
+  source-app-private-key:
+    description: Private key of that GitHub App
+    required: false
+    default: ''
+  source-token:
+    description: Token with read access to source-repository (used when no App is given)
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Validate source inputs
+      id: source
+      if: ${{ inputs.source-repository != '' }}
+      shell: bash
+      env:
+        SOURCE_REPOSITORY: ${{ inputs.source-repository }}
+        SOURCE_REF: ${{ inputs.source-ref }}
+        SOURCE_PATH: ${{ inputs.source-path }}
+        SOURCE_PATH_ENV: ${{ inputs.source-path-env }}
+        HAS_APP: ${{ inputs.source-app-id != '' && inputs.source-app-private-key != '' }}
+        HAS_TOKEN: ${{ inputs.source-token != '' }}
+      run: |
+        missing=0
+        for input in SOURCE_REF SOURCE_PATH SOURCE_PATH_ENV; do
+          if [[ -z "${!input//[[:space:]]/}" ]]; then
+            printf '::error::%s is required when source-repository (%s) is set\n' "$input" "$SOURCE_REPOSITORY" >&2
+            missing=1
+          fi
+        done
+        if [[ "$HAS_APP" != true && "$HAS_TOKEN" != true ]]; then
+          printf '::error::No credentials for %s: pass the source-app-id and source-app-private-key secrets, or source-token. Check that these secrets exist on the calling repository.\n' "$SOURCE_REPOSITORY" >&2
+          missing=1
+        fi
+        if [[ ! "$SOURCE_PATH_ENV" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          printf '::error::source-path-env must be a valid environment variable name\n' >&2
+          missing=1
+        fi
+        [[ "$missing" == 0 ]]
+        if [[ ! "$SOURCE_REPOSITORY" =~ ^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]]; then
+          printf '::error::source-repository must be owner/name\n' >&2
+          exit 1
+        fi
+        printf 'owner=%s\nname=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+
+    - name: Mint source repository token
+      id: app-token
+      if: ${{ inputs.source-repository != '' && inputs.source-app-id != '' && inputs.source-app-private-key != '' }}
+      uses: actions/create-github-app-token@v2
+      with:
+        app-id: ${{ inputs.source-app-id }}
+        private-key: ${{ inputs.source-app-private-key }}
+        owner: ${{ steps.source.outputs.owner }}
+        repositories: ${{ steps.source.outputs.name }}
+
+    - name: Check out source repository
+      if: ${{ inputs.source-repository != '' }}
+      uses: actions/checkout@v5
+      with:
+        repository: ${{ inputs.source-repository }}
+        ref: ${{ inputs.source-ref }}
+        path: ${{ inputs.source-path }}
+        token: ${{ steps.app-token.outputs.token || inputs.source-token }}
+        persist-credentials: false
+
+    - name: Export source path
+      if: ${{ inputs.source-repository != '' }}
+      shell: bash
+      env:
+        SOURCE_PATH: ${{ inputs.source-path }}
+        SOURCE_PATH_ENV: ${{ inputs.source-path-env }}
+      run: printf '%s=%s\n' "$SOURCE_PATH_ENV" "$SOURCE_PATH" >> "$GITHUB_ENV"
+
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ inputs.go-version-file }}

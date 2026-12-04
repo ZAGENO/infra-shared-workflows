@@ -174,3 +174,43 @@ their actual Bash validation/tag-generation steps, and mock cloud actions and
 Docker setup. They cover dev/generated/explicit tags, non-dev isolation, missing
 configuration, preserved paths/build settings, and safe shell/output handling.
 They do not authenticate to clouds, build containers, or push images.
+
+## Go CI (reusable workflow)
+
+`.github/workflows/go-ci.yaml` (`on: workflow_call`) runs CI for a Go service as four
+separate checks, shown as `<caller job> / build`, `/ test`, `/ lint` and `/ vulncheck`:
+
+| Job | What it runs |
+| --- | --- |
+| `build` | `make build` |
+| `test` | `make cover COVER_MIN=<coverage-threshold> COVER_EXCLUDE=<coverage-exclude>`; uploads `coverage.out` as the `coverage` artifact (1 day) |
+| `lint` | `make proto`, then `golangci-lint` at `golangci-lint-version` with the caller's `.golangci.yml` |
+| `vulncheck` | `make proto`, then `govulncheck ./...`; fails on any reachable known vulnerability |
+
+The calling repository provides `make build`, `make cover` (writes `coverage.out` and
+applies the gate) and `make proto` (may be a no-op).
+
+Inputs (all optional): `go-version-file` (`go.mod`), `coverage-threshold` (`80`),
+`coverage-exclude` (`gen/`), `golangci-lint-version` (pinned), `runs-on`
+(`self-hosted`), and for an extra private checkout `source-repository`,
+`source-ref`, `source-path` and `source-path-env` (`PROTOS_DIR`). When
+`source-repository` is set, every job checks it out at `source-ref` into
+`source-path` with `persist-credentials: false` and exports
+`<source-path-env>=<source-path>`.
+
+Secrets for that checkout: `source-app-id` and `source-app-private-key` (a GitHub
+App with `Contents: read`; each job mints a short-lived token for that repository
+only), or `source-token`.
+
+```yaml
+jobs:
+  go-ci:
+    uses: ZAGENO/infra-shared-workflows/.github/workflows/go-ci.yaml@main
+    with:
+      source-repository: ZAGENO/protos
+      source-ref: <pinned commit>
+      source-path: third_party/protos
+    secrets:
+      source-app-id: ${{ secrets.PROTOS_APP_ID }}
+      source-app-private-key: ${{ secrets.PROTOS_APP_PRIVATE_KEY }}
+```
