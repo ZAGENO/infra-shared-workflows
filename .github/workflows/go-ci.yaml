@@ -1,0 +1,165 @@
+name: go-ci
+
+# Reusable CI for Go services: build, race tests with a coverage gate, golangci-lint and
+# govulncheck, each as its own stably named check (<caller job> / build|test|lint|vulncheck).
+#
+# The calling repository must provide these make targets: build, cover, proto (a no-op is fine).
+# `make cover` must write coverage.out and apply the coverage gate itself; it is run as
+# `make cover COVER_MIN=<coverage-threshold> COVER_EXCLUDE=<coverage-exclude>`.
+#
+# Optional extra checkout (for example a private protobuf repository): set source-repository,
+# source-ref and source-path. Each job then checks it out with persist-credentials: false and
+# exports <source-path-env>=<source-path>, so the caller's Makefile uses that checkout instead of
+# fetching it. Authenticate with either a GitHub App (source-app-id + source-app-private-key; a
+# short-lived token is minted in every job) or a token (source-token).
+
+on:
+  workflow_call:
+    inputs:
+      go-version-file:
+        description: Path to go.mod (or go.work) that pins the Go version
+        type: string
+        default: go.mod
+      coverage-threshold:
+        description: Minimum total coverage in percent; passed to make cover as COVER_MIN
+        type: string
+        default: "80"
+      coverage-exclude:
+        description: Package path prefix excluded from coverage (generated code); passed as COVER_EXCLUDE
+        type: string
+        default: gen/
+      source-repository:
+        description: Extra repository to check out before every job (owner/name). Empty skips it
+        type: string
+        default: ""
+      source-ref:
+        description: Commit, branch or tag of source-repository
+        type: string
+        default: ""
+      source-path:
+        description: Workspace-relative path for the source-repository checkout
+        type: string
+        default: ""
+      source-path-env:
+        description: Environment variable that receives source-path
+        type: string
+        default: PROTOS_DIR
+      golangci-lint-version:
+        description: Pinned golangci-lint version; the caller's .golangci.yml is used
+        type: string
+        default: v2.15.0
+      runs-on:
+        description: Runner label
+        type: string
+        default: self-hosted
+    secrets:
+      source-app-id:
+        description: GitHub App ID with Contents read on source-repository
+        required: false
+      source-app-private-key:
+        description: Private key of that GitHub App
+        required: false
+      source-token:
+        description: Token with read access to source-repository (used when no App is given)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ZAGENO/infra-shared-workflows/go-ci-setup@main
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          source-repository: ${{ inputs.source-repository }}
+          source-ref: ${{ inputs.source-ref }}
+          source-path: ${{ inputs.source-path }}
+          source-path-env: ${{ inputs.source-path-env }}
+          source-app-id: ${{ secrets.source-app-id }}
+          source-app-private-key: ${{ secrets.source-app-private-key }}
+          source-token: ${{ secrets.source-token }}
+      - name: make build
+        run: make build
+
+  test:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ZAGENO/infra-shared-workflows/go-ci-setup@main
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          source-repository: ${{ inputs.source-repository }}
+          source-ref: ${{ inputs.source-ref }}
+          source-path: ${{ inputs.source-path }}
+          source-path-env: ${{ inputs.source-path-env }}
+          source-app-id: ${{ secrets.source-app-id }}
+          source-app-private-key: ${{ secrets.source-app-private-key }}
+          source-token: ${{ secrets.source-token }}
+      - name: make cover
+        env:
+          COVER_MIN: ${{ inputs.coverage-threshold }}
+          COVER_EXCLUDE: ${{ inputs.coverage-exclude }}
+        run: make cover COVER_MIN="$COVER_MIN" COVER_EXCLUDE="$COVER_EXCLUDE"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 1
+          if-no-files-found: ignore
+
+  lint:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ZAGENO/infra-shared-workflows/go-ci-setup@main
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          source-repository: ${{ inputs.source-repository }}
+          source-ref: ${{ inputs.source-ref }}
+          source-path: ${{ inputs.source-path }}
+          source-path-env: ${{ inputs.source-path-env }}
+          source-app-id: ${{ secrets.source-app-id }}
+          source-app-private-key: ${{ secrets.source-app-private-key }}
+          source-token: ${{ secrets.source-token }}
+      - name: make proto
+        run: make proto
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: ${{ inputs.golangci-lint-version }}
+
+  vulncheck:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ZAGENO/infra-shared-workflows/go-ci-setup@main
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+          source-repository: ${{ inputs.source-repository }}
+          source-ref: ${{ inputs.source-ref }}
+          source-path: ${{ inputs.source-path }}
+          source-path-env: ${{ inputs.source-path-env }}
+          source-app-id: ${{ secrets.source-app-id }}
+          source-app-private-key: ${{ secrets.source-app-private-key }}
+          source-token: ${{ secrets.source-token }}
+      - name: make proto
+        run: make proto
+      - uses: golang/govulncheck-action@v1.1.0
+        with:
+          repo-checkout: false
+          go-version-file: ${{ inputs.go-version-file }}
