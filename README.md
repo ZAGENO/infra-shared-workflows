@@ -1,5 +1,11 @@
 # This is a PUBLIC REPO. DO NOT add any company proprietary code.
 
+## Reusable service pipeline (pilot)
+
+`.github/workflows/service-pipeline.yaml` covers test, Sonar, gitleaks, a single image build, trivy and the
+push to GAR (dev/staging) in one `workflow_call`. See [docs/service-pipeline.md](docs/service-pipeline.md)
+and the callers in [examples/service-pipeline/](examples/service-pipeline/).
+
 ## Container image publishing
 
 These composite actions **build and publish images**; they do not deploy images

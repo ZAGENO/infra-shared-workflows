@@ -1,0 +1,686 @@
+# Reusable service pipeline (workflow_call).
+#
+#   test -> sonar -> secret scan -> build the image ONCE -> trivy -> push to GAR (dev and/or staging)
+#
+# Trunk-based delivery:
+#   push to the trunk branch (default `main`)  -> publishes to every environment in `publish_on_trunk`
+#   PR labelled `deploy-to-dev` / `deploy-to-stg` -> publishes that environment from the PR head
+#   PR without a deploy label                   -> builds and scans the image, pushes nothing
+#   production                                  -> never published here; promote a staging image instead
+#
+# Tags are `<environment>.<sha8>-<run_number + run_number_offset>` plus `latest`, which matches the
+# `^<env>.[hex]+-(?P<rn>[0-9]+)` numerical image policies used by the GitOps repos.
+#
+# Callers must grant `id-token: write` and `contents: read`. See docs/service-pipeline.md.
+# This is a PUBLIC repo: no company project IDs, hostnames or credentials in here; they come from
+# the caller's inputs, secrets, or organization variables.
+name: Service pipeline
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        description: Image name and Artifact Registry repository name (e.g. cart-service)
+        type: string
+        required: true
+      language:
+        description: "java | python | node | docker (docker = no build/test step, Dockerfile only)"
+        type: string
+        required: true
+      runs_on:
+        description: Runner label for every job
+        type: string
+        default: self-hosted
+      working_directory:
+        description: Directory the build/test commands run in
+        type: string
+        default: .
+
+      # --- build & test -------------------------------------------------------------------------
+      java_version:
+        type: string
+        default: '17'
+      java_distribution:
+        type: string
+        default: zulu
+      maven_args:
+        description: Extra Maven arguments for build and sonar (e.g. "-s settings.xml -P development,coverage")
+        type: string
+        default: ''
+      python_version:
+        type: string
+        default: '3.12'
+      python_extra_index_url:
+        description: Extra pip index WITHOUT credentials (host/path/simple); NEXUS_USERNAME/PASSWORD are added
+        type: string
+        default: ''
+      node_version:
+        type: string
+        default: '20'
+      install_command:
+        description: Override the dependency install command
+        type: string
+        default: ''
+      test_command:
+        description: Override the test command (must produce coverage for Sonar)
+        type: string
+        default: ''
+      build_outputs:
+        description: Paths (multiline) handed from the test job to sonar and the image build. Default per language.
+        type: string
+        default: ''
+
+      # --- quality & security -------------------------------------------------------------------
+      sonar:
+        description: Run SonarCloud analysis (skipped with a warning when SONAR_TOKEN is not available)
+        type: boolean
+        default: true
+      sonar_quality_gate:
+        description: Fail the pipeline (and block publishing) when the quality gate fails
+        type: boolean
+        default: true
+      sonar_project_key:
+        description: Defaults to <owner>_<repo>
+        type: string
+        default: ''
+      sonar_organization:
+        description: Defaults to vars.SONAR_ORGANIZATION, then the lowercase repository owner
+        type: string
+        default: ''
+      security_mode:
+        description: "warn = report gitleaks/trivy findings only; enforce = fail on leaks and fixable HIGH/CRITICAL CVEs"
+        type: string
+        default: warn
+
+      # --- image --------------------------------------------------------------------------------
+      dockerfile:
+        type: string
+        default: ./Dockerfile
+      build_context:
+        type: string
+        default: .
+      build_args:
+        description: Extra docker build args (multiline KEY=VALUE)
+        type: string
+        default: ''
+      nexus_build_args:
+        description: >-
+          Also pass NEXUS_USERNAME/NEXUS_PASSWORD as build ARGs (legacy; they end up in image history).
+          They are always available as BuildKit secrets `nexus_username` / `nexus_password`.
+        type: boolean
+        default: true
+      build_image_on_pr:
+        description: Build and scan the image on unlabelled PRs (no push)
+        type: boolean
+        default: true
+
+      # --- publishing ---------------------------------------------------------------------------
+      trunk_branch:
+        type: string
+        default: main
+      publish_on_trunk:
+        description: Comma-separated environments published on a push to the trunk branch
+        type: string
+        default: development,staging
+      environments:
+        description: Explicit comma-separated override (e.g. from a workflow_dispatch input). Production is ignored.
+        type: string
+        default: ''
+      run_number_offset:
+        description: >-
+          Added to github.run_number in tags. Set it above the last run number of the workflow this
+          replaces, or numerical image policies will ignore the new (lower-numbered) tags.
+        type: number
+        default: 0
+      dev_gar_host:
+        description: Defaults to vars.GAR_DEV_HOST
+        type: string
+        default: ''
+      dev_gar_project:
+        description: Defaults to vars.GAR_DEV_PROJECT
+        type: string
+        default: ''
+      staging_gar_host:
+        description: Defaults to vars.GAR_STAGING_HOST
+        type: string
+        default: ''
+      staging_gar_project:
+        description: Defaults to vars.GAR_STAGING_PROJECT
+        type: string
+        default: ''
+
+    secrets:
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+      NEXUS_USERNAME:
+        required: false
+      NEXUS_PASSWORD:
+        required: false
+      SONAR_TOKEN:
+        required: false
+      DOCKERHUB_USERNAME:
+        description: Optional, avoids Docker Hub pull rate limits for base images
+        required: false
+      DOCKERHUB_PASSWORD:
+        required: false
+
+    outputs:
+      environments:
+        description: Comma-separated environments that were published (empty when nothing was pushed)
+        value: ${{ jobs.plan.outputs.environments }}
+      image_suffix:
+        description: "<sha8>-<run> part of the tag, e.g. for the production promotion workflow"
+        value: ${{ jobs.plan.outputs.suffix }}
+      image_digest:
+        value: ${{ jobs.image.outputs.digest }}
+
+permissions:
+  contents: read
+
+env:
+  TRIVY_VERSION: "0.76.2"
+  TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+jobs:
+  # ---------------------------------------------------------------------------------------------
+  plan:
+    runs-on: ${{ inputs.runs_on }}
+    outputs:
+      environments: ${{ steps.plan.outputs.environments }}
+      publish: ${{ steps.plan.outputs.publish }}
+      build_image: ${{ steps.plan.outputs.build_image }}
+      suffix: ${{ steps.plan.outputs.suffix }}
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - name: Decide what to publish
+        id: plan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          TRUNK: ${{ inputs.trunk_branch }}
+          ON_TRUNK: ${{ inputs.publish_on_trunk }}
+          OVERRIDE: ${{ inputs.environments }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN: ${{ github.run_number }}
+          OFFSET: ${{ inputs.run_number_offset }}
+          LANGUAGE: ${{ inputs.language }}
+          BUILD_ON_PR: ${{ inputs.build_image_on_pr }}
+          DEV_HOST: ${{ inputs.dev_gar_host || vars.GAR_DEV_HOST }}
+          DEV_PROJECT: ${{ inputs.dev_gar_project || vars.GAR_DEV_PROJECT }}
+          STG_HOST: ${{ inputs.staging_gar_host || vars.GAR_STAGING_HOST }}
+          STG_PROJECT: ${{ inputs.staging_gar_project || vars.GAR_STAGING_PROJECT }}
+          SERVICE: ${{ inputs.service_name }}
+          SECURITY_MODE: ${{ inputs.security_mode }}
+        run: |
+          set -euo pipefail
+          case "$LANGUAGE" in java|python|node|docker) ;; *) echo "::error::language must be java|python|node|docker, got '$LANGUAGE'"; exit 1;; esac
+          case "$SECURITY_MODE" in warn|enforce) ;; *) echo "::error::security_mode must be warn|enforce"; exit 1;; esac
+          if [[ ! "$SERVICE" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]]; then echo "::error::invalid service_name '$SERVICE'"; exit 1; fi
+
+          envs=""
+          if [[ -n "$OVERRIDE" ]]; then
+            envs="$OVERRIDE"
+          elif [[ "$EVENT" == push && "$REF_NAME" == "$TRUNK" ]]; then
+            envs="$ON_TRUNK"
+          elif [[ "$EVENT" == pull_request ]]; then
+            if [[ -n "$HEAD_REPO" && "$HEAD_REPO" != "$REPO" ]]; then
+              echo "::notice::PR from a fork: nothing will be published"
+            else
+              jq -e 'index("deploy-to-dev")' <<<"$LABELS" >/dev/null && envs="development"
+              jq -e 'index("deploy-to-stg")' <<<"$LABELS" >/dev/null && envs="${envs:+$envs,}staging"
+            fi
+          fi
+
+          # normalise, de-duplicate, drop production
+          out=()
+          IFS=',' read -ra list <<<"$envs"
+          for e in ${list[@]+"${list[@]}"}; do
+            e="$(tr -d '[:space:]' <<<"$e")"
+            case "$e" in
+              dev|development) e=development ;;
+              stg|staging) e=staging ;;
+              "") continue ;;
+              prod|production) echo "::warning::production is never published by this pipeline; promote a staging image instead"; continue ;;
+              *) echo "::error::unknown environment '$e'"; exit 1 ;;
+            esac
+            [[ " ${out[*]-} " == *" $e "* ]] || out+=("$e")
+          done
+
+          targets="[]"
+          for e in ${out[@]+"${out[@]}"}; do
+            if [[ "$e" == development ]]; then host="$DEV_HOST"; project="$DEV_PROJECT"; else host="$STG_HOST"; project="$STG_PROJECT"; fi
+            if [[ -z "$host" || -z "$project" ]]; then
+              echo "::error::No Artifact Registry configured for $e (set the ${e}_gar_* inputs or the GAR_* organization variables)"; exit 1
+            fi
+            targets=$(jq -c --arg env "$e" --arg image "$host/$project/$SERVICE/$SERVICE" --arg host "$host" \
+              '. + [{env: $env, image: $image, host: $host}]' <<<"$targets")
+          done
+
+          suffix="${SHA::8}-$((RUN + OFFSET))"
+          joined=$(IFS=,; echo "${out[*]-}")
+          publish=false; [[ -n "$joined" ]] && publish=true
+          build_image=$publish
+          if [[ "$publish" == false && "$EVENT" == pull_request && "$BUILD_ON_PR" == true ]]; then build_image=true; fi
+
+          {
+            echo "environments=$joined"
+            echo "publish=$publish"
+            echo "build_image=$build_image"
+            echo "suffix=$suffix"
+            echo "targets=$targets"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publish: ${joined:-nothing} · tag suffix: $suffix · build image: $build_image"
+
+  # ---------------------------------------------------------------------------------------------
+  build-test:
+    needs: plan
+    if: inputs.language != 'docker'
+    runs-on: ${{ inputs.runs_on }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+    env:
+      NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
+      NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - if: inputs.language == 'java'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: ${{ inputs.java_distribution }}
+          java-version: ${{ inputs.java_version }}
+          cache: maven
+
+      - if: inputs.language == 'python'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - if: inputs.language == 'node'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install dependencies
+        if: inputs.language != 'java'
+        env:
+          LANGUAGE: ${{ inputs.language }}
+          INSTALL: ${{ inputs.install_command }}
+          EXTRA_INDEX: ${{ inputs.python_extra_index_url }}
+        run: |
+          set -euo pipefail
+          if [[ "$LANGUAGE" == python && -n "$EXTRA_INDEX" ]]; then
+            if [[ -n "$NEXUS_USERNAME" ]]; then
+              export PIP_EXTRA_INDEX_URL="https://${NEXUS_USERNAME}:${NEXUS_PASSWORD}@${EXTRA_INDEX#https://}"
+            else
+              export PIP_EXTRA_INDEX_URL="https://${EXTRA_INDEX#https://}"
+            fi
+          fi
+          if [[ -n "$INSTALL" ]]; then eval "$INSTALL"; exit 0; fi
+          if [[ "$LANGUAGE" == python ]]; then
+            pip install --root-user-action=ignore --quiet pytest pytest-cov
+            if [[ -f requirements-dev.txt ]]; then pip install --root-user-action=ignore --quiet -r requirements-dev.txt
+            elif [[ -f requirements.txt ]]; then pip install --root-user-action=ignore --quiet -r requirements.txt
+            elif [[ -f pyproject.toml ]]; then pip install --root-user-action=ignore --quiet -e .
+            fi
+          else
+            if [[ -f yarn.lock ]]; then corepack enable >/dev/null 2>&1 || true; yarn install --frozen-lockfile
+            else npm ci; fi
+          fi
+
+      - name: Test
+        env:
+          LANGUAGE: ${{ inputs.language }}
+          TEST: ${{ inputs.test_command }}
+          MAVEN_ARGS_IN: ${{ inputs.maven_args }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TEST" ]]; then eval "$TEST"; exit 0; fi
+          case "$LANGUAGE" in
+            java)   eval "mvn -B -ntp verify $MAVEN_ARGS_IN" ;;
+            python) pytest --cov --cov-report=xml ;;
+            node)   if [[ -f yarn.lock ]]; then yarn test --coverage --watchAll=false; else npm test -- --coverage --watchAll=false; fi ;;
+          esac
+
+      # Packed as a tarball so paths survive exactly (upload-artifact strips the common parent dir).
+      - name: Pack build outputs
+        env:
+          LANGUAGE: ${{ inputs.language }}
+          OUTPUTS: ${{ inputs.build_outputs }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OUTPUTS" ]]; then
+            case "$LANGUAGE" in
+              java)   OUTPUTS="target" ;;
+              python) OUTPUTS="coverage.xml" ;;
+              node)   OUTPUTS=$'coverage\ndist\nbuild' ;;
+            esac
+          fi
+          paths=()
+          while IFS= read -r p; do
+            p="$(sed -e 's#^\./##' -e 's#/*$##' <<<"$p")"
+            [[ -z "$p" ]] && continue
+            if [[ -e "$p" ]]; then paths+=("$p"); else echo "::notice::build output '$p' not found, skipped"; fi
+          done <<<"$OUTPUTS"
+          tar -czf "$RUNNER_TEMP/build-outputs.tgz" --files-from /dev/null
+          if (( ${#paths[@]} )); then tar -czf "$RUNNER_TEMP/build-outputs.tgz" "${paths[@]}"; fi
+          ls -lh "$RUNNER_TEMP/build-outputs.tgz"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-outputs
+          path: ${{ runner.temp }}/build-outputs.tgz
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------------------------
+  sonar:
+    needs: build-test
+    if: inputs.sonar && inputs.language != 'docker'
+    runs-on: ${{ inputs.runs_on }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
+      NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+      PROJECT_KEY: ${{ inputs.sonar_project_key || format('{0}_{1}', github.repository_owner, github.event.repository.name) }}
+      ORGANIZATION: ${{ inputs.sonar_organization || vars.SONAR_ORGANIZATION }}
+      QUALITY_GATE: ${{ inputs.sonar_quality_gate }}
+    steps:
+      - name: Check token
+        id: token
+        run: |
+          if [[ -z "$SONAR_TOKEN" ]]; then
+            echo "::warning::SONAR_TOKEN is not available (fork PR or missing secret): Sonar skipped"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+          org="${ORGANIZATION:-${GITHUB_REPOSITORY_OWNER,,}}"
+          echo "organization=$org" >> "$GITHUB_OUTPUT"
+
+      - if: steps.token.outputs.ok == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - if: steps.token.outputs.ok == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-outputs
+          path: ${{ runner.temp }}
+
+      - name: Unpack build outputs
+        if: steps.token.outputs.ok == 'true'
+        run: tar -xzf "$RUNNER_TEMP/build-outputs.tgz"
+
+      - if: steps.token.outputs.ok == 'true' && inputs.language == 'java'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: ${{ inputs.java_distribution }}
+          java-version: ${{ inputs.java_version }}
+          cache: maven
+
+      - name: Sonar (Maven)
+        if: steps.token.outputs.ok == 'true' && inputs.language == 'java'
+        env:
+          MAVEN_ARGS_IN: ${{ inputs.maven_args }}
+          ORG: ${{ steps.token.outputs.organization }}
+        run: |
+          set -euo pipefail
+          eval "mvn -B -ntp $MAVEN_ARGS_IN org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+            -Dsonar.projectKey=\"\$PROJECT_KEY\" -Dsonar.organization=\"\$ORG\" \
+            -Dsonar.host.url=https://sonarcloud.io -Dsonar.qualitygate.wait=\"\$QUALITY_GATE\""
+
+      - name: Sonar (scanner)
+        if: steps.token.outputs.ok == 'true' && inputs.language != 'java'
+        uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6.0.0
+        with:
+          projectBaseDir: ${{ inputs.working_directory }}
+          args: >
+            -Dsonar.projectKey=${{ env.PROJECT_KEY }}
+            -Dsonar.organization=${{ steps.token.outputs.organization }}
+            -Dsonar.host.url=https://sonarcloud.io
+            -Dsonar.qualitygate.wait=${{ inputs.sonar_quality_gate }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  # ---------------------------------------------------------------------------------------------
+  secret-scan:
+    needs: plan
+    runs-on: ${{ inputs.runs_on }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Gitleaks (working tree)
+        shell: bash
+        env:
+          MODE: ${{ inputs.security_mode }}
+        run: |
+          set -euo pipefail
+          f="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$f" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$f"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" gitleaks
+
+          set +e
+          "$RUNNER_TEMP/gitleaks" dir . --redact --no-banner --exit-code 2 \
+            --report-format json --report-path "$RUNNER_TEMP/gitleaks.json"
+          rc=$?
+          set -e
+          if [[ $rc -ne 0 && $rc -ne 2 ]]; then echo "::error::gitleaks failed to run ($rc)"; exit $rc; fi
+
+          count=$(jq 'length' "$RUNNER_TEMP/gitleaks.json" 2>/dev/null || echo 0)
+          {
+            echo "### Gitleaks: $count finding(s)"
+            if [[ "$count" -gt 0 ]]; then
+              echo "| File | Line | Rule |"; echo "|---|---|---|"
+              jq -r '.[] | "| \(.File) | \(.StartLine) | \(.RuleID) |"' "$RUNNER_TEMP/gitleaks.json"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "::warning file=\(.File),line=\(.StartLine)::gitleaks: \(.RuleID) (value redacted)"' "$RUNNER_TEMP/gitleaks.json" || true
+
+          if [[ "$count" -gt 0 && "$MODE" == enforce ]]; then
+            echo "::error::$count potential secret(s) found; rotate them and remove them from the repository"; exit 1
+          fi
+
+  # ---------------------------------------------------------------------------------------------
+  image:
+    needs: [plan, build-test, sonar, secret-scan]
+    # build-test/sonar are skipped for language=docker or sonar=false; anything else must have succeeded
+    if: >-
+      always()
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.build_image == 'true'
+      && needs.secret-scan.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.build-test.result)
+      && contains(fromJSON('["success","skipped"]'), needs.sonar.result)
+    runs-on: ${{ inputs.runs_on }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - if: inputs.language != 'docker'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-outputs
+          path: ${{ runner.temp }}
+
+      - name: Unpack build outputs
+        if: inputs.language != 'docker'
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        run: tar -xzf "$RUNNER_TEMP/build-outputs.tgz"
+
+      - name: Compute tags
+        id: tags
+        shell: bash
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          SUFFIX: ${{ needs.plan.outputs.suffix }}
+          SERVICE: ${{ inputs.service_name }}
+        run: |
+          set -euo pipefail
+          local_ref="local/$SERVICE:$SUFFIX"
+          {
+            echo "local=$local_ref"
+            echo "tags<<EOF"
+            echo "$local_ref"
+            jq -r --arg s "$SUFFIX" '.[] | "\(.image):\(.env).\($s)", "\(.image):latest"' <<<"$TARGETS"
+            echo "EOF"
+            echo "hosts=$(jq -r '[.[].host] | unique | join(" ")' <<<"$TARGETS")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Docker Hub (optional)
+        shell: bash
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_PASS: ${{ secrets.DOCKERHUB_PASSWORD }}
+        run: |
+          if [[ -n "$DH_USER" && -n "$DH_PASS" ]]; then
+            docker login -u "$DH_USER" --password-stdin <<<"$DH_PASS" >/dev/null && echo "Logged in to Docker Hub"
+          fi
+
+      # Same builder setup as build-and-push-image (works on the self-hosted runners)
+      - name: Set up Docker context
+        shell: bash
+        run: docker context create builders >/dev/null 2>&1 || true
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          endpoint: builders
+          cache-binary: false
+
+      - name: Build once (not pushed yet)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ inputs.build_context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/amd64
+          provenance: false
+          load: true
+          push: false
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            ${{ inputs.nexus_build_args && format('NEXUS_USERNAME={0}', secrets.NEXUS_USERNAME) || '' }}
+            ${{ inputs.nexus_build_args && format('NEXUS_PASSWORD={0}', secrets.NEXUS_PASSWORD) || '' }}
+            ${{ inputs.build_args }}
+          secrets: |
+            nexus_username=${{ secrets.NEXUS_USERNAME }}
+            nexus_password=${{ secrets.NEXUS_PASSWORD }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.event.pull_request.head.sha || github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ inputs.service_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}
+
+      - name: Trivy image scan
+        shell: bash
+        env:
+          IMAGE: ${{ steps.tags.outputs.local }}
+          MODE: ${{ inputs.security_mode }}
+        run: |
+          set -euo pipefail
+          f="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$f" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$f"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" trivy
+
+          "$RUNNER_TEMP/trivy" image --quiet --scanners vuln,secret --severity HIGH,CRITICAL \
+            --format json --output "$RUNNER_TEMP/trivy.json" "$IMAGE"
+
+          q='[.Results[]? | .Vulnerabilities[]?]'
+          total=$(jq "$q | length" "$RUNNER_TEMP/trivy.json")
+          fixable=$(jq "$q | map(select(.FixedVersion != null and .FixedVersion != \"\")) | length" "$RUNNER_TEMP/trivy.json")
+          secrets=$(jq '[.Results[]? | .Secrets[]?] | length' "$RUNNER_TEMP/trivy.json")
+          {
+            echo "### Trivy: $total HIGH/CRITICAL ($fixable fixable), $secrets secret(s) in image"
+            if [[ "$fixable" -gt 0 ]]; then
+              echo "| Package | Installed | Fixed | Severity | CVE |"; echo "|---|---|---|---|---|"
+              jq -r "$q | map(select(.FixedVersion != null and .FixedVersion != \"\")) | .[:50][] | \"| \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion) | \(.Severity) | \(.VulnerabilityID) |\"" "$RUNNER_TEMP/trivy.json"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$MODE" == enforce && ( "$fixable" -gt 0 || "$secrets" -gt 0 ) ]]; then
+            echo "::error::Trivy: $fixable fixable HIGH/CRITICAL vulnerabilities, $secrets secret(s) in the image"; exit 1
+          elif [[ "$fixable" -gt 0 || "$secrets" -gt 0 ]]; then
+            echo "::warning::Trivy: $fixable fixable HIGH/CRITICAL vulnerabilities, $secrets secret(s) in the image (security_mode=warn)"
+          fi
+
+      - name: Authenticate to Google Cloud
+        if: needs.plan.outputs.publish == 'true'
+        id: auth
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          token_format: access_token
+          create_credentials_file: false
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Push
+        if: needs.plan.outputs.publish == 'true'
+        id: push
+        shell: bash
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          HOSTS: ${{ steps.tags.outputs.hosts }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+          LOCAL: ${{ steps.tags.outputs.local }}
+        run: |
+          set -euo pipefail
+          for h in $HOSTS; do
+            docker login -u oauth2accesstoken --password-stdin "https://$h" <<<"$TOKEN" >/dev/null
+          done
+          while IFS= read -r t; do
+            [[ -z "$t" || "$t" == "$LOCAL" ]] && continue
+            docker push --quiet "$t"
+          done <<<"$TAGS"
+          digest=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$LOCAL" | head -1 | sed 's/.*@//')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          for h in $HOSTS; do docker logout "https://$h" >/dev/null || true; done
+
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          SUFFIX: ${{ needs.plan.outputs.suffix }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Image"
+            if [[ "$PUBLISH" != true ]]; then
+              echo "Built and scanned, **not pushed** (no trunk push and no \`deploy-to-dev\` / \`deploy-to-stg\` label)."
+            else
+              echo "| Environment | Image |"; echo "|---|---|"
+              jq -r --arg s "$SUFFIX" '.[] | "| \(.env) | `\(.image):\(.env).\($s)` |"' <<<"$TARGETS"
+              echo
+              echo "Digest: \`${DIGEST:-n/a}\`"
+              echo
+              echo "Next: the GitOps image automation rolls these out. Production: promote the staging image with suffix \`$SUFFIX\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
