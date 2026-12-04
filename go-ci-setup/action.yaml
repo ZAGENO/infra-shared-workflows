@@ -100,6 +100,34 @@ runs:
         SOURCE_PATH_ENV: ${{ inputs.source-path-env }}
       run: printf '%s=%s\n' "$SOURCE_PATH_ENV" "$SOURCE_PATH" >> "$GITHUB_ENV"
 
+    # The self-hosted runners (summerwind/actions-runner-dind, Ubuntu) ship without make, and
+    # `go test -race` needs cgo and a C compiler. Install only what is missing.
+    - name: Install build tools
+      shell: bash
+      run: |
+        missing=()
+        command -v make >/dev/null 2>&1 || missing+=(make)
+        command -v gcc >/dev/null 2>&1 || missing+=(gcc libc6-dev)
+        if [[ ${#missing[@]} -eq 0 ]]; then
+          printf 'make and gcc are present\n'
+          exit 0
+        fi
+        if ! command -v apt-get >/dev/null 2>&1; then
+          printf '::error::Missing %s and no apt-get on this runner; use a runner image with make and gcc.\n' "${missing[*]}" >&2
+          exit 1
+        fi
+        sudo_cmd=()
+        if [[ "$(id -u)" != 0 ]]; then
+          if ! sudo -n true 2>/dev/null; then
+            printf '::error::Missing %s and no passwordless sudo to install them.\n' "${missing[*]}" >&2
+            exit 1
+          fi
+          sudo_cmd=(sudo -n)
+        fi
+        printf 'Installing: %s\n' "${missing[*]}"
+        "${sudo_cmd[@]}" apt-get update -qq
+        "${sudo_cmd[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+
     - uses: actions/setup-go@v5
       with:
         go-version-file: ${{ inputs.go-version-file }}
